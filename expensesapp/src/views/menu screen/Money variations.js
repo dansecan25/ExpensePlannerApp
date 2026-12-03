@@ -1,21 +1,23 @@
 import React, { useCallback, useMemo, useState } from "react";
-import { t, useLanguage } from "../../i18n/i18n";
+import { accountLabel, t, useLanguage } from "../../i18n/i18n";
 import { Alert, ScrollView, View } from "react-native";
 import { useFocusEffect } from "@react-navigation/native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import CustomButton from "../../components/customButton/customButton";
 import CustomText from "../../components/customText/customText";
 import {
+  deleteAccountTransfer,
   deleteExpense,
   getExpensesBy,
   getLocalDate,
   stopExpenseRecurrence,
 } from "../../utils/database_connector";
+import { isCreditAccount } from "../../utils/creditAccountSchedule";
 import { formatDisplayDate } from "../../utils/dateFormatting";
 import { dateOptions, EntryCard, money, Section, styles, useFinanceData } from "./Shared";
 export default function MoneyVariationsScreen({ navigation }) {
   useLanguage();
-  const { data, error } = useFinanceData();
+  const { data, error, reload } = useFinanceData();
   const [transactions, setTransactions] = useState([]);
 
   const reloadTransactions = useCallback(async () => {
@@ -66,6 +68,46 @@ export default function MoneyVariationsScreen({ navigation }) {
   const otherTransactions = visibleTransactions.filter(
     transaction => !transaction.recurrence_frequency,
   );
+
+  const creditAccountIds = new Set(
+    (data?.accounts || []).filter(isCreditAccount).map(account => account.id),
+  );
+  const creditPayments = (data?.accountTransfers || []).filter(
+    transfer =>
+      creditAccountIds.has(transfer.to_account_id) &&
+      String(transfer.date).slice(0, 10) >= transactionWindow.from,
+  );
+  const confirmDeleteCreditPayment = payment =>
+    Alert.alert(
+      t("Delete credit card payment"),
+      t("Delete the {amount} payment from {from} to {card} on {date}? The card's debt will show again from that date.", {
+        amount: money(payment.amount, currency),
+        from: accountLabel(payment.from_account_name) || t("the source account"),
+        card: accountLabel(payment.to_account_name) || t("the destination account"),
+        date: formatDisplayDate(payment.date),
+      }),
+      [
+        { text: t("Cancel"), style: "cancel" },
+        {
+          text: t("Delete"),
+          style: "destructive",
+          onPress: async () => {
+            try {
+              await deleteAccountTransfer(payment.id);
+              await reload();
+            } catch (deleteError) {
+              console.error("Failed to delete credit payment:", deleteError);
+              Alert.alert(
+                t("Could not delete transaction"),
+                deleteError instanceof Error
+                  ? deleteError.message
+                  : t("Please try again."),
+              );
+            }
+          },
+        },
+      ],
+    );
 
   const renderTransactionGroups = items => {
     const months = new Map();
@@ -214,6 +256,55 @@ export default function MoneyVariationsScreen({ navigation }) {
           style={styles.actionButton}
           text={t("Add money variation")}
         />
+        {creditAccountIds.size ? (
+          <CustomButton
+            onPress={() =>
+              navigation.navigate("Add general expense", {
+                initialKind: "credit_payment",
+              })
+            }
+            style={styles.actionButton}
+            text={t("Pay credit card")}
+            type="secondary"
+          />
+        ) : null}
+        {creditAccountIds.size ? (
+          <Section title={t("Credit card payments")}>
+            {creditPayments.map(payment => (
+              <EntryCard
+                key={payment.id}
+                title={t("{from} → {card}", {
+                  from: accountLabel(payment.from_account_name),
+                  card: accountLabel(payment.to_account_name),
+                })}
+              >
+                {dateOptions(
+                  `${formatDisplayDate(payment.date)}  ·  ${money(
+                    payment.amount,
+                    currency,
+                  )}`,
+                )}
+                {payment.recurrence_frequency
+                  ? dateOptions(
+                      t("Repeats {frequency}", {
+                        frequency: t(payment.recurrence_frequency),
+                      }),
+                    )
+                  : null}
+                {payment.description ? dateOptions(payment.description) : null}
+                <CustomButton
+                  onPress={() => confirmDeleteCreditPayment(payment)}
+                  style={styles.inlineButton}
+                  text={t("Delete payment")}
+                  type="warning"
+                />
+              </EntryCard>
+            ))}
+            {creditPayments.length === 0
+              ? dateOptions(t("No credit card payments yet. Use \"Pay credit card\" to schedule one before the card's payment date."))
+              : null}
+          </Section>
+        ) : null}
         <Section title={t("Repeating transactions")}>
           {error ? dateOptions(t("Could not load your account settings.")) : null}
           {renderTransactionGroups(recurringTransactions)}

@@ -18,6 +18,7 @@ import CustomTextInput from "../components/customTextInput/customTextInput";
 import DatePicker from "../components/datePicker/DatePicker";
 import { dropdownStyles } from "../components/customDropdown/dropdownStylesCustom";
 import {
+  createAccountTransfer,
   createTag,
   getAccountsCreated,
   getAllTags,
@@ -26,7 +27,18 @@ import {
   isValidLocalDate,
   insertExpense,
 } from "../utils/database_connector";
-import { getDeductionAffordabilityRiskWithinSixMonths } from "../utils/financeCalculations";
+import {
+  getAccountBalancesOnDate,
+  getCashflowProjection,
+  getDeductionAffordabilityRiskWithinSixMonths,
+} from "../utils/financeCalculations";
+import {
+  getCreditPaymentSuggestion,
+  getNextCreditPaymentDate,
+  isCreditAccount,
+} from "../utils/creditAccountSchedule";
+import { formatDisplayDate } from "../utils/dateFormatting";
+import { getGroupSavingsAvailable } from "../utils/savingsCalculations";
 import { confirmProjectedNegativeBalance } from "../utils/financeWarnings";
 import { getColors } from "../utils/color-picker";
 import { useTheme } from "../utils/themeContext";
@@ -38,6 +50,7 @@ const TransactionForm = ({
   initialTagId = null,
   initialTagName = "",
   initialSavingsWithdrawal = false,
+  initialKind = null,
 }) => {
   useLanguage();
   useTheme();
@@ -49,9 +62,14 @@ const TransactionForm = ({
   const [description, setDescription] = useState("");
   const [date, setDate] = useState(getLocalDate());
   const [kind, setKind] = useState(
-    initialSavingsWithdrawal ? "savings_use" : "expense",
+    initialSavingsWithdrawal ? "savings_use" : initialKind || "expense",
   );
   const [accounts, setAccounts] = useState([]);
+  const [accountRows, setAccountRows] = useState([]);
+  const [creditAccountId, setCreditAccountId] = useState(null);
+  const [payFromAccountId, setPayFromAccountId] = useState(null);
+  const [amountEdited, setAmountEdited] = useState(false);
+  const [financeData, setFinanceData] = useState(null);
   const [tags, setTags] = useState([]);
   const [accountId, setAccountId] = useState(null);
   const [tagId, setTagId] = useState(initialTagId);
@@ -70,23 +88,37 @@ const TransactionForm = ({
     let isMounted = true;
     const loadOptions = async () => {
       try {
-        const [accountRows, tagRows] = await Promise.all([
+        const [loadedAccounts, tagRows, loadedFinanceData] = await Promise.all([
           getAccountsCreated(),
           getAllTags(),
+          // Only needed for credit payments; the form still works without it.
+          getCashflowData().catch(dataError => {
+            console.error("Failed to load balances for the form:", dataError);
+            return null;
+          }),
         ]);
         if (isMounted) {
           const defaultAccount =
-            accountRows.find(
+            loadedAccounts.find(
               account =>
                 account.name.trim().toLocaleLowerCase() === "main account",
-            ) || accountRows[0];
+            ) || loadedAccounts[0];
+          setAccountRows(loadedAccounts);
+          setFinanceData(loadedFinanceData);
           setAccounts(
-            accountRows.map(account => ({
+            loadedAccounts.map(account => ({
               label: accountLabel(account.name),
               value: account.id,
             })),
           );
           setAccountId(current => current ?? defaultAccount?.id ?? null);
+          const firstCredit = loadedAccounts.find(isCreditAccount);
+          const firstBank =
+            [defaultAccount, ...loadedAccounts].find(
+              account => account && !isCreditAccount(account),
+            ) ?? null;
+          setCreditAccountId(current => current ?? firstCredit?.id ?? null);
+          setPayFromAccountId(current => current ?? firstBank?.id ?? null);
           setTags(
             tagRows.map(tag => ({
               label: tag.name,
@@ -105,6 +137,53 @@ const TransactionForm = ({
       isMounted = false;
     };
   }, []);
+
+  const isCreditPayment = kind === "credit_payment";
+  const creditAccounts = accountRows.filter(isCreditAccount);
+  const creditAccount =
+    creditAccounts.find(account => account.id === creditAccountId) ?? null;
+  const creditOptions = creditAccounts.map(account => ({
+    label: accountLabel(account.name),
+    value: account.id,
+  }));
+  const payFromOptions = accountRows
+    .filter(account => !isCreditAccount(account))
+    .map(account => ({ label: accountLabel(account.name), value: account.id }));
+  const currency = financeData?.salary?.currency || "";
+  const formatAmount = value =>
+    `${Number(value || 0).toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })} ${currency}`.trim();
+  const creditProjection = React.useMemo(
+    () =>
+      isCreditPayment && financeData && creditAccount
+        ? getCashflowProjection(financeData, new Date())
+        : null,
+    [isCreditPayment, financeData, creditAccount],
+  );
+  const creditSuggestion =
+    creditProjection && creditAccount && isValidLocalDate(date)
+      ? getCreditPaymentSuggestion(creditAccount, creditProjection, date)
+      : null;
+
+  // Choosing a card starts the payment on its next due date for what is owed.
+  useEffect(() => {
+    if (!isCreditPayment || !creditProjection || !creditAccount) {
+      return;
+    }
+    const dueDate = getNextCreditPaymentDate(creditAccount, creditProjection);
+    if (dueDate) {
+      setDate(dueDate);
+    }
+    setAmountEdited(false);
+  }, [isCreditPayment, creditProjection, creditAccount]);
+  useEffect(() => {
+    if (isCreditPayment && !amountEdited && creditSuggestion) {
+      const suggested = Math.round(creditSuggestion.suggestedAmount * 100) / 100;
+      setAmount(suggested > 0 ? String(suggested) : "");
+    }
+  }, [isCreditPayment, amountEdited, creditSuggestion?.suggestedAmount]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const normalizedTagQuery = tagQuery.trim().toLocaleLowerCase();
   const matchingTags = tags.filter(tag =>
@@ -179,8 +258,13 @@ const TransactionForm = ({
     (inflatedAmount.trim() !== "" &&
       Number.isFinite(numericInflatedAmount) &&
       numericInflatedAmount >= numericAmount);
-  const canSave =
-    name.trim().length > 0 &&
+  const canSave = isCreditPayment
+    ? creditAccountId !== null &&
+      payFromAccountId !== null &&
+      Number.isFinite(numericAmount) &&
+      numericAmount > 0 &&
+      isValidLocalDate(date)
+    : name.trim().length > 0 &&
     amount.trim().length > 0 &&
     Number.isFinite(numericAmount) &&
     numericAmount > 0 &&
@@ -190,7 +274,107 @@ const TransactionForm = ({
       !recurrenceEndDate ||
       (isValidLocalDate(recurrenceEndDate) && recurrenceEndDate >= date));
 
+  const confirm = (title, message, confirmText) =>
+    new Promise(resolve =>
+      Alert.alert(
+        title,
+        message,
+        [
+          { text: t("Cancel"), style: "cancel", onPress: () => resolve(false) },
+          { text: confirmText, onPress: () => resolve(true) },
+        ],
+        { cancelable: true, onDismiss: () => resolve(false) },
+      ),
+    );
+
+  const saveCreditPayment = async () => {
+    if (!canSave) {
+      Alert.alert(
+        t("Check payment details"),
+        t("Choose the credit card, the account paying it, a valid date, and a positive amount."),
+      );
+      return;
+    }
+    setIsSaving(true);
+    try {
+      const latestData = await getCashflowData();
+      const projection = getCashflowProjection(
+        latestData,
+        new Date(),
+        Math.max(
+          730,
+          Math.ceil(
+            (new Date(`${date}T12:00:00`).getTime() - Date.now()) / 86400000,
+          ) + 1,
+        ),
+      );
+      const balances = getAccountBalancesOnDate(projection, date).accounts;
+      const sourceBalance = Number(
+        balances.find(account => account.id === payFromAccountId)?.balance || 0,
+      );
+      const sourceName = accountLabel(
+        accountRows.find(account => account.id === payFromAccountId)?.name,
+      );
+      if (sourceBalance < numericAmount) {
+        Alert.alert(
+          t("Insufficient funds"),
+          t("Only {amount} is projected in {account} on {date}.", {
+            amount: formatAmount(sourceBalance),
+            account: sourceName || t("the source account"),
+            date: formatDisplayDate(date),
+          }),
+        );
+        return;
+      }
+      const owed = Math.max(
+        0,
+        -Number(
+          balances.find(account => account.id === creditAccountId)?.balance || 0,
+        ),
+      );
+      if (
+        numericAmount > owed + 0.005 &&
+        !(await confirm(
+          t("Pay more than owed?"),
+          t("{card} is projected to owe {amount} on {date}. The extra will stay on the card as credit.", {
+            card: accountLabel(creditAccount?.name),
+            amount: formatAmount(owed),
+            date: formatDisplayDate(date),
+          }),
+          t("Pay anyways"),
+        ))
+      ) {
+        return;
+      }
+      await createAccountTransfer({
+        date,
+        fromAccountId: payFromAccountId,
+        toAccountId: creditAccountId,
+        amount: numericAmount,
+        availableBalance: sourceBalance,
+        description:
+          description.trim() ||
+          t("Credit card payment · {card}", {
+            card: accountLabel(creditAccount?.name),
+          }),
+      });
+      navigation.goBack();
+    } catch (error) {
+      console.error("Failed to save credit payment:", error);
+      Alert.alert(
+        t("Could not save payment"),
+        error instanceof Error ? error.message : t("Please try again."),
+      );
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const handleSave = async () => {
+    if (isCreditPayment) {
+      await saveCreditPayment();
+      return;
+    }
     if (!canSave) {
       console.warn("[Transaction warning] Invalid transaction details.", {
         name,
@@ -215,6 +399,28 @@ const TransactionForm = ({
     setIsSaving(true);
     try {
       const inflated = isInflated ? numericInflatedAmount : null;
+      if (kind === "savings_use") {
+        const latestData = await getCashflowData();
+        const available = getGroupSavingsAvailable(latestData.expenses, {
+          tagId,
+          accountId,
+          asOfDate: date,
+        });
+        if (numericAmount > available + 0.005) {
+          Alert.alert(
+            t("Not enough savings"),
+            t("This group has {amount} saved in {account} on {date}. Use the account that holds the savings, or record a smaller amount.", {
+              amount: formatAmount(Math.max(0, available)),
+              account:
+                accountLabel(
+                  accountRows.find(account => account.id === accountId)?.name,
+                ) || t("account"),
+              date: formatDisplayDate(date),
+            }),
+          );
+          return;
+        }
+      }
       if (kind !== "income" && kind !== "savings_use") {
         const financeData = await getCashflowData();
         const affordabilityRisk = getDeductionAffordabilityRiskWithinSixMonths(
@@ -296,8 +502,9 @@ const TransactionForm = ({
     }
   };
 
-  const title =
-    kind === "income"
+  const title = isCreditPayment
+    ? t("Pay a credit card")
+    : kind === "income"
       ? t("Record income")
       : kind === "savings_use"
         ? t("Record savings used")
@@ -347,11 +554,66 @@ const TransactionForm = ({
                   type={kind === "income" ? "primary" : "secondary"}
                 />
               ) : null}
+              {creditAccounts.length ? (
+                <CustomButton
+                  onPress={() => {
+                    setKind("credit_payment");
+                    setIsInflated(false);
+                    setIsRecurringDeduction(false);
+                  }}
+                  style={styles.choice}
+                  text={t("Pay credit")}
+                  type={isCreditPayment ? "primary" : "secondary"}
+                />
+              ) : null}
             </View>
           </>
         )}
-        {isVariation && (
-          <Field label={t("Date (YYYY-MM-DD)")}>
+        {isCreditPayment && (
+          <>
+            <CustomText
+              type="body4"
+              text={t("Moves money from one of your accounts to the card. The card's debt goes down by the same amount on the payment date, and your total balance does not change.")}
+              style={styles.helpText}
+            />
+            <Field label={t("Credit card")}>
+              <Dropdown
+                data={creditOptions}
+                dropdownPosition="bottom"
+                keyboardAvoiding={false}
+                labelField="label"
+                onChange={item => setCreditAccountId(item.value)}
+                placeholder={t("Select credit card")}
+                placeholderStyle={dropdownStyles.placeholderText}
+                selectedTextStyle={dropdownStyles.selectedText}
+                style={dropdownStyles.input}
+                value={creditAccountId}
+                valueField="value"
+              />
+            </Field>
+            <Field label={t("Pay from")}>
+              <Dropdown
+                data={payFromOptions}
+                dropdownPosition="bottom"
+                keyboardAvoiding={false}
+                labelField="label"
+                onChange={item => setPayFromAccountId(item.value)}
+                placeholder={t("Select account")}
+                placeholderStyle={dropdownStyles.placeholderText}
+                selectedTextStyle={dropdownStyles.selectedText}
+                style={dropdownStyles.input}
+                value={payFromAccountId}
+                valueField="value"
+              />
+            </Field>
+          </>
+        )}
+        {(isVariation || isCreditPayment) && (
+          <Field
+            label={
+              isCreditPayment ? t("Payment date") : t("Date (YYYY-MM-DD)")
+            }
+          >
             <DatePicker
               placeholder={t("Select transaction date")}
               setValue={setDate}
@@ -359,19 +621,36 @@ const TransactionForm = ({
             />
           </Field>
         )}
-
-        <Field label={t("Name")}>
-          <CustomTextInput
-            placeholder={kind === "income" ? t("Where did the income come from?") : t("What was it?")}
-            setValue={setName}
-            value={name}
+        {isCreditPayment && creditSuggestion ? (
+          <CustomText
+            type="body5"
+            text={t("Statement cut {cut} · due {due} · still owed on it: {statement} · owed on the card that day: {owed}", {
+              cut: formatDisplayDate(creditSuggestion.cutDate),
+              due: formatDisplayDate(creditSuggestion.dueDate),
+              statement: formatAmount(creditSuggestion.statementAmount),
+              owed: formatAmount(creditSuggestion.owedOnDate),
+            })}
+            style={styles.helpText}
           />
-        </Field>
+        ) : null}
+
+        {!isCreditPayment && (
+          <Field label={t("Name")}>
+            <CustomTextInput
+              placeholder={kind === "income" ? t("Where did the income come from?") : t("What was it?")}
+              setValue={setName}
+              value={name}
+            />
+          </Field>
+        )}
         <Field label={t("Amount")}>
           <CustomTextInput
             keyboardType="decimal-pad"
             placeholder="0.00"
-            setValue={setAmount}
+            setValue={value => {
+              setAmount(value);
+              setAmountEdited(true);
+            }}
             value={amount}
           />
         </Field>
@@ -467,6 +746,7 @@ const TransactionForm = ({
             value={description}
           />
         </Field>
+        {!isCreditPayment && (
         <Field label={t("Account")}>
           <Dropdown
             data={accounts}
@@ -482,6 +762,8 @@ const TransactionForm = ({
             valueField="value"
           />
         </Field>
+        )}
+        {!isCreditPayment && (
         <Field
           label={
             kind === "savings" ? t("Savings tag (optional)") : t("Tag (optional)")
@@ -636,6 +918,7 @@ const TransactionForm = ({
             </>
           )}
         </Field>
+        )}
         <CustomButton
           disabled={!canSave || isSaving}
           onPress={handleSave}
@@ -643,7 +926,9 @@ const TransactionForm = ({
           text={
             isSaving
               ? t("Saving...")
-              : kind === "income"
+              : isCreditPayment
+                ? t("Save payment")
+                : kind === "income"
                 ? t("Add income")
                 : kind === "savings"
                   ? t("Add savings")
@@ -769,11 +1054,16 @@ const styles = StyleSheet.create({
   },
   choiceRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 10,
     marginTop: 10,
   },
   choice: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: "45%",
+  },
+  helpText: {
+    marginTop: 12,
   },
   checkRow: {
     flexDirection: "row",

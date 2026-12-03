@@ -3,6 +3,7 @@ import TransactionForm from "./TransactionForm";
 export default function GeneralExpenseAddScreen({ navigation, route }) {
   return (
     <TransactionForm
+      initialKind={route?.params?.initialKind ?? null}
       initialTagId={route?.params?.initialTagId ?? null}
       initialTagName={route?.params?.initialTagName ?? ""}
       initialSavingsWithdrawal={

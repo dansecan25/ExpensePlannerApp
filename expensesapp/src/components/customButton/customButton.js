@@ -16,6 +16,7 @@ export default function CustomButton({
   disabled = false,
   style = {},
   fontSize = 16, // 👈 NEW PROP
+  accessibilityLabel,
 }) {
   useTheme();
   const hasText = Boolean(text);
@@ -33,6 +34,8 @@ export default function CustomButton({
 
   return (
     <TouchableOpacity
+      accessibilityLabel={accessibilityLabel}
+      accessibilityRole="button"
       style={containerStyles}
       onPress={onPress}
       disabled={disabled}

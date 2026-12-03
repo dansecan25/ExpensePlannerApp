@@ -236,13 +236,22 @@ const createIncomeEvents = (data, projectionThroughDate) => {
 };
 
 const createSubscriptionEvents = (subscription, fromDate, throughDate) => {
-  if (!subscription.active) {
+  // A paused subscription keeps the charges made up to its pause date. Ones
+  // paused before that date was recorded have no known history to keep.
+  const pausedDate = subscription.paused_date
+    ? asDateString(subscription.paused_date)
+    : null;
+  if (!Number(subscription.active) && !pausedDate) {
     return [];
   }
+  const lastDate =
+    !Number(subscription.active) && pausedDate < throughDate
+      ? pausedDate
+      : throughDate;
   return getSubscriptionOccurrenceDates(
     subscription,
     fromDate,
-    throughDate,
+    lastDate,
   ).map(date => ({
     date,
     amount: Number(subscription.amount),

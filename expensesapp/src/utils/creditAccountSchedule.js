@@ -89,3 +89,54 @@ export const getCreditAccountStatus = (
     pastDueDate: pastDue ? getLocalDate(lastDue) : null,
   };
 };
+
+// The statement a payment made on paymentDate settles: the last cut on or
+// before that date. Suggests what is still owed on it, or, when that
+// statement is already paid, everything owed on the card by that date.
+export const getCreditPaymentSuggestion = (
+  account,
+  projection,
+  paymentDate,
+  asOf = new Date(),
+) => {
+  const cutDay = Number(account?.credit_cut_day);
+  const paymentDay = Number(account?.credit_payment_day);
+  if (!isCreditAccount(account) || !(cutDay >= 1) || !(paymentDay >= 1)) {
+    return null;
+  }
+  const payment = dateAtNoon(paymentDate);
+  const cutThisMonth = dayInMonth(payment.getFullYear(), payment.getMonth(), cutDay);
+  const cut =
+    cutThisMonth <= payment
+      ? cutThisMonth
+      : dayInMonth(payment.getFullYear(), payment.getMonth() - 1, cutDay);
+  const cutString = getLocalDate(cut);
+  const statementRemaining = Math.max(
+    0,
+    getOwedOn(projection, account.id, cutString, asOf) -
+      getPaidBetween(projection, account.id, cutString, paymentDate),
+  );
+  const owedOnDate = getOwedOn(projection, account.id, paymentDate, asOf);
+  return {
+    cutDate: cutString,
+    dueDate: getLocalDate(paymentDueAfterCut(cut, paymentDay)),
+    statementAmount: statementRemaining,
+    owedOnDate,
+    suggestedAmount: statementRemaining > 0.005 ? statementRemaining : owedOnDate,
+  };
+};
+
+// When the next payment is due: the open statement if something is still
+// owed on it, otherwise the statement that closes at the next cut.
+export const getNextCreditPaymentDate = (account, projection, asOf = new Date()) => {
+  const status = getCreditAccountStatus(account, projection, asOf);
+  if (!status) {
+    return null;
+  }
+  if (status.statementClosed && status.amountDue > 0.005) {
+    return status.dueDate;
+  }
+  return getLocalDate(
+    paymentDueAfterCut(dateAtNoon(status.nextCutDate), Number(account.credit_payment_day)),
+  );
+};

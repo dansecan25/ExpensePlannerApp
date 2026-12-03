@@ -85,3 +85,46 @@ export const getSavingsGroupPlan = (movements, spending, today) => {
     isOpenEnded: openEnded,
   };
 };
+
+const movementTagIds = movement =>
+  String(movement.tag_ids || "")
+    .split(",")
+    .filter(Boolean)
+    .map(Number);
+
+const inSavingsGroup = (movement, tagId) =>
+  tagId === null || tagId === undefined
+    ? movementTagIds(movement).length === 0
+    : movementTagIds(movement).includes(Number(tagId));
+
+export const isSavingsContribution = movement =>
+  movement.kind === "savings" ||
+  (movement.kind === "expense" && Number(movement.is_savings) === 1);
+
+export const isSavingsSpending = movement =>
+  movement.kind === "savings_use" ||
+  (movement.kind === "expense" && Number(movement.is_savings_withdrawal) === 1);
+
+// Savings a group holds in one account on a date: its contributions so far,
+// less every use recorded against the group from that account. tagId null
+// means savings with no group.
+export const getGroupSavingsAvailable = (
+  expenses,
+  { tagId = null, accountId, asOfDate },
+) => {
+  const inScope = movement =>
+    inSavingsGroup(movement, tagId) &&
+    Number(movement.account_id) === Number(accountId);
+  const contributions = expenses.filter(
+    movement => isSavingsContribution(movement) && inScope(movement),
+  );
+  const used = expenses
+    .filter(
+      movement =>
+        isSavingsSpending(movement) &&
+        inScope(movement) &&
+        movement.date.slice(0, 10) <= asOfDate,
+    )
+    .reduce((total, movement) => total + Number(movement.value || 0), 0);
+  return getSavingsAvailableAsOfDate(contributions, asOfDate) - used;
+};

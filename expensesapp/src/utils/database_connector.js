@@ -1,5 +1,6 @@
 import { open } from "react-native-nitro-sqlite";
 import { isSupportedLanguage, t } from "../i18n/i18n";
+import { getSubscriptionOccurrenceDates } from "./subscriptionSchedule";
 
 export const getDB = () => {
   if (!globalThis.__financeDB) {
@@ -304,6 +305,7 @@ export const initDatabase = async () => {
   await ensureColumn(db, "account_transfers", "excluded_dates", "TEXT");
   await ensureColumn(db, "salary", "excluded_dates", "TEXT");
   await ensureColumn(db, "salary", "language", "TEXT NOT NULL DEFAULT 'en'");
+  await ensureColumn(db, "subscriptions", "paused_date", "TEXT");
   await db.execute(`
     UPDATE months_expenses
     SET created_at = CURRENT_TIMESTAMP
@@ -341,6 +343,45 @@ export const initDatabase = async () => {
     await db.executeAsync(
       "UPDATE subscriptions SET account_id = ? WHERE account_id IS NULL;",
       [defaultAccountId],
+    );
+  }
+  await migrateLegacySavingsUsed(db);
+};
+
+// Before 1.2.0 a savings movement kept a single "amount used" number that each
+// save overwrote. Usage is now a list of "savings used" transactions, so any old
+// amount becomes one such transaction, dated with its savings movement (when the
+// old number started counting) and tagged with the same groups.
+const migrateLegacySavingsUsed = async db => {
+  const legacyRows = readRows(
+    await db.execute(
+      `SELECT id, date, name, account_id, savings_used
+       FROM months_expenses
+       WHERE savings_used > 0;`,
+    ),
+  );
+  for (const row of legacyRows) {
+    const result = await db.executeAsync(
+      `INSERT INTO months_expenses
+        (date, name, description, value, account_id, kind, is_savings,
+         is_savings_withdrawal)
+       VALUES (?, ?, ?, ?, ?, 'savings_use', 0, 1);`,
+      [
+        String(row.date).slice(0, 10),
+        row.name,
+        t("Moved from the earlier \"amount used\" field"),
+        Number(row.savings_used),
+        row.account_id,
+      ],
+    );
+    await db.executeAsync(
+      `INSERT OR IGNORE INTO expense_tags (expense_id, tag_id)
+       SELECT ?, tag_id FROM expense_tags WHERE expense_id = ?;`,
+      [result.insertId, row.id],
+    );
+    await db.executeAsync(
+      "UPDATE months_expenses SET savings_used = 0 WHERE id = ?;",
+      [row.id],
     );
   }
 };
@@ -984,22 +1025,6 @@ export const insertExpense = async (
   return result.insertId;
 };
 
-export const updateSavingsAmountUsed = async (expenseId, amountUsed) => {
-  const numericAmount = Number(amountUsed);
-  if (!Number.isInteger(Number(expenseId)) || !Number.isFinite(numericAmount) || numericAmount < 0) {
-    throw new Error(t("Enter a valid amount used from savings."));
-  }
-  const result = await getDB().executeAsync(
-    `UPDATE months_expenses
-     SET savings_used = ?
-     WHERE id = ? AND is_savings = 1;`,
-    [numericAmount, Number(expenseId)],
-  );
-  if (result.rowsAffected === 0) {
-    throw new Error(t("The savings movement could not be found."));
-  }
-};
-
 export const deleteExpense = async id => {
   const db = getDB();
   await db.executeAsync("DELETE FROM expense_tags WHERE expense_id = ?;", [id]);
@@ -1186,10 +1211,39 @@ export const getSubscriptions = async () => {
   return readRows(result);
 };
 
+// Pausing keeps the charges made up to the pause date. Resuming skips the
+// charges that fell inside the pause, so history stays as it happened.
 export const setSubscriptionActive = async (id, active) => {
-  await getDB().executeAsync(
-    "UPDATE subscriptions SET active = ? WHERE id = ?;",
-    [active ? 1 : 0, id],
+  const db = getDB();
+  const today = getLocalDate();
+  if (!active) {
+    await db.executeAsync(
+      "UPDATE subscriptions SET active = 0, paused_date = ? WHERE id = ? AND active = 1;",
+      [today, id],
+    );
+    return;
+  }
+  const subscription = readRows(
+    await db.execute("SELECT * FROM subscriptions WHERE id = ?;", [id]),
+  )[0];
+  if (!subscription) {
+    throw new Error(t("The subscription could not be found."));
+  }
+  const excluded = splitExcludedDates(subscription.excluded_dates);
+  if (subscription.paused_date && subscription.paused_date < today) {
+    const yesterday = addDaysToDate(today, -1);
+    const firstSkipped = addDaysToDate(subscription.paused_date, 1);
+    if (firstSkipped <= yesterday) {
+      excluded.push(
+        ...getSubscriptionOccurrenceDates(subscription, firstSkipped, yesterday),
+      );
+    }
+  }
+  await db.executeAsync(
+    `UPDATE subscriptions
+     SET active = 1, paused_date = NULL, excluded_dates = ?
+     WHERE id = ?;`,
+    [[...new Set(excluded)].sort().join(",") || null, id],
   );
 };
 
@@ -1458,6 +1512,7 @@ export const replaceDatabaseFromBackup = async backupContent => {
         [defaultAccountId],
       );
     }
+    await migrateLegacySavingsUsed(db);
     await syncSavingsGroupFlags(db);
 
     const foreignKeyViolations = readRows(

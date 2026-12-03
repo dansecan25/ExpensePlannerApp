@@ -25,10 +25,12 @@ the update check against this repository's GitHub Releases.
   pre-last available day of the month), or variable income recorded as it arrives.
 - **Deductions:** Costa Rica's Hacienda income-tax brackets and CCSS, editable from Settings.
 - **Accounts:** bank, cash and credit card accounts, with transfers and credit card cut-off and
-  payment dates.
+  payment dates. **Pay credit** (in Home → Add and Money variations) schedules a card payment from
+  another account, prefilled with what is owed for the statement and its due date.
 - **Movements:** one-off and recurring movements, tags, subscriptions, and optional "inflated"
   amounts that plan with a safety margin.
-- **Savings:** savings groups and goals, with a record of how saved money was spent.
+- **Savings:** savings groups and goals. Money used from a group is recorded as separate entries that
+  add up, without taking it out of the account a second time.
 - **Your data:** JSON backup and restore with confirmation, and a factory reset in Settings.
 - **Interface:** light, dark or system appearance, in English or Spanish.
 - **Automatic updates:** new versions are downloaded from GitHub Releases and installed after you
@@ -145,8 +147,8 @@ same private keystore. Release builds refuse to fall back to the debug key.
 2. Commit, then tag that commit with the same version and push the tag:
 
    ```sh
-   git tag v1.0.1
-   git push origin v1.0.1
+   git tag v1.2.0
+   git push origin v1.2.0
    ```
 
 3. The workflow checks that the tag matches `versionName`, builds the signed APK, and attaches

@@ -14,7 +14,7 @@ import {
   deleteExpense,
   deleteSavingsGroupTag,
   getLocalDate,
-  updateSavingsAmountUsed,
+  insertExpense,
 } from "../../utils/database_connector";
 import { formatDisplayDate } from "../../utils/dateFormatting";
 import {
@@ -22,6 +22,7 @@ import {
   parseExcludedDates,
 } from "../../utils/recurringDeductionSchedule";
 import {
+  getGroupSavingsAvailable,
   getSavingsAvailableAsOfDate,
   getSavingsGroupPlan,
 } from "../../utils/savingsCalculations";
@@ -83,7 +84,8 @@ export default function SavingsMovementsScreen({ navigation }) {
   const { data, error, reload } = useFinanceData();
   const [isCreatingGroup, setIsCreatingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
-  const [savingsUsedDrafts, setSavingsUsedDrafts] = useState({});
+  const [useDrafts, setUseDrafts] = useState({});
+  const [savingUseFor, setSavingUseFor] = useState(null);
   const currency = data?.salary?.currency || "";
   const savingsMovements = useMemo(
     () =>
@@ -272,36 +274,113 @@ export default function SavingsMovementsScreen({ navigation }) {
     }
   };
 
-  const saveSavingsUsed = async movement => {
-    const amount = Number(
-      savingsUsedDrafts[movement.id] ?? movement.savings_used ?? 0,
-    );
-    const accountAvailable =
-      Number(savingsByAccount.get(movement.account_id) || 0) +
-      Number(movement.savings_used || 0);
-    if (!Number.isFinite(amount) || amount < 0 || amount > accountAvailable) {
+  const groupKey = group => String(group.id ?? "untagged");
+  // Only real tags and untagged savings can be matched to new usage entries.
+  const canRecordUse = group => group.id === null || typeof group.id === "number";
+  const groupAccountsWithSavings = group =>
+    (data?.accounts || [])
+      .map(account => ({
+        account,
+        available: getGroupSavingsAvailable(data?.expenses || [], {
+          tagId: group.id,
+          accountId: account.id,
+          asOfDate: today,
+        }),
+      }))
+      .filter(entry => entry.available > 0.005)
+      .sort((left, right) => right.available - left.available);
+  const updateUseDraft = (group, changes) =>
+    setUseDrafts(current => ({
+      ...current,
+      [groupKey(group)]: { ...current[groupKey(group)], ...changes },
+    }));
+
+  const recordUse = async group => {
+    const draft = useDrafts[groupKey(group)] || {};
+    const sources = groupAccountsWithSavings(group);
+    const accountId = group.selectedAccountId ?? draft.accountId;
+    const source =
+      sources.find(entry => entry.account.id === accountId) ?? sources[0];
+    const amount = Number(String(draft.amount ?? "").replace(",", "."));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      Alert.alert(
+        t("Check savings used"),
+        t("Enter how much you used as a positive amount."),
+      );
+      return;
+    }
+    if (!source || amount > source.available + 0.005) {
       Alert.alert(
         t("Check savings used"),
         t("The amount used cannot exceed savings currently available in this account."),
       );
       return;
     }
+    setSavingUseFor(groupKey(group));
     try {
-      await updateSavingsAmountUsed(movement.id, amount);
-      setSavingsUsedDrafts(current => {
+      await insertExpense(
+        draft.note?.trim() || t("Savings used"),
+        amount,
+        null,
+        typeof group.id === "number" ? [group.id] : [],
+        source.account.id,
+        today,
+        "",
+        { kind: "savings_use", isSavingsWithdrawal: true },
+      );
+      setUseDrafts(current => {
         const updated = { ...current };
-        delete updated[movement.id];
+        delete updated[groupKey(group)];
         return updated;
       });
       await reload();
     } catch (saveError) {
-      console.error("Failed to update savings used:", saveError);
+      console.error("Failed to record savings use:", saveError);
       Alert.alert(
         t("Could not update savings usage"),
         saveError instanceof Error ? saveError.message : t("Please try again."),
       );
+    } finally {
+      setSavingUseFor(null);
     }
   };
+
+  const confirmDeleteUse = movement =>
+    Alert.alert(
+      t("Delete savings use"),
+      t('Delete "{name}" ({amount})? The amount goes back to the group\'s available savings.', {
+        name: movement.name,
+        amount: money(movement.value, currency),
+      }),
+      [
+        { text: t("Cancel"), style: "cancel" },
+        {
+          text: t("Delete"),
+          style: "destructive",
+          onPress: async () => {
+            try {
+              await deleteExpense(movement.id);
+              await reload();
+            } catch (deleteError) {
+              console.error("Failed to delete savings use:", deleteError);
+              Alert.alert(t("Could not delete movement"), t("Please try again."));
+            }
+          },
+        },
+      ],
+    );
+
+  const showGroupHelp = group =>
+    Alert.alert(
+      t("Using money from a savings group"),
+      [
+        t("Money you save is taken out of its account when you save it, so spending it later must not take it out again."),
+        t("• Record use: type an amount (and an optional note) and press it. Every use is kept as its own entry and they add up, so you can record 500 today and another 500 later."),
+        t("• Record expense from this group: the same thing with the full form, to choose a date, name, account, or description."),
+        t("Neither of them changes your account balances; they only lower what is available in \"{name}\".", { name: group.name }),
+        t("• Add savings to this group: moves more money from an account into this group. That one does lower the account's balance."),
+      ].join("\n\n"),
+    );
 
   const createGroup = async () => {
     if (!newGroupName.trim()) {
@@ -378,6 +457,82 @@ export default function SavingsMovementsScreen({ navigation }) {
       initialTagName: group.id === null ? "" : group.name,
       initialSavingsWithdrawal: true,
     });
+
+  const addSavingsToGroup = group =>
+    navigation.navigate("Add general expense", {
+      initialKind: "savings",
+      initialTagId: typeof group.id === "number" ? group.id : null,
+      initialTagName: group.id === null ? "" : group.name,
+    });
+
+  const renderUseForm = group => {
+    const draft = useDrafts[groupKey(group)] || {};
+    const sources = groupAccountsWithSavings(group);
+    if (!sources.length) {
+      return dateOptions(t("Nothing available to use in this group yet."));
+    }
+    const selectedAccountId = sources.some(
+      entry => entry.account.id === draft.accountId,
+    )
+      ? draft.accountId
+      : sources[0].account.id;
+    return (
+      <View style={localStyles.useForm}>
+        <CustomText type="body4" text={t("Record money used today")} />
+        <CustomTextInput
+          keyboardType="decimal-pad"
+          placeholder={t("Amount used")}
+          setValue={value => updateUseDraft(group, { amount: value })}
+          style={styles.inputSpacing}
+          value={draft.amount ?? ""}
+        />
+        <CustomTextInput
+          placeholder={t("What was it for? (optional)")}
+          setValue={value => updateUseDraft(group, { note: value })}
+          style={styles.inputSpacing}
+          value={draft.note ?? ""}
+        />
+        {sources.length > 1 ? (
+          <Dropdown
+            data={sources.map(entry => ({
+              label: `${accountLabel(entry.account.name)} · ${money(
+                entry.available,
+                currency,
+              )}`,
+              value: entry.account.id,
+            }))}
+            dropdownPosition="bottom"
+            keyboardAvoiding={false}
+            labelField="label"
+            onChange={item => updateUseDraft(group, { accountId: item.value })}
+            placeholder={t("Select account")}
+            placeholderStyle={dropdownStyles.placeholderText}
+            selectedTextStyle={dropdownStyles.selectedText}
+            style={[dropdownStyles.input, styles.inputSpacing]}
+            value={selectedAccountId}
+            valueField="value"
+          />
+        ) : (
+          dateOptions(
+            t("From {account} · {amount} available", {
+              account: accountLabel(sources[0].account.name),
+              amount: money(sources[0].available, currency),
+            }),
+          )
+        )}
+        <CustomButton
+          disabled={savingUseFor === groupKey(group)}
+          onPress={() =>
+            recordUse({ ...group, selectedAccountId })
+          }
+          style={styles.inlineButton}
+          text={
+            savingUseFor === groupKey(group) ? t("Saving...") : t("Record use")
+          }
+        />
+      </View>
+    );
+  };
 
   return (
     <SafeAreaView style={styles.screen}>
@@ -498,10 +653,26 @@ export default function SavingsMovementsScreen({ navigation }) {
                 {plan
                   ? dateOptions(plannedTotalLabel(plan, currency))
                   : null}
+                {canRecordUse(group) ? renderUseForm(group) : null}
+                <View style={localStyles.actionRow}>
+                  <CustomButton
+                    onPress={() => addSpending(group)}
+                    style={localStyles.actionButton}
+                    text={t("Record expense from this group")}
+                    type="secondary"
+                  />
+                  <CustomButton
+                    accessibilityLabel={t("What does this do?")}
+                    onPress={() => showGroupHelp(group)}
+                    style={localStyles.helpButton}
+                    text="?"
+                    type="secondary"
+                  />
+                </View>
                 <CustomButton
-                  onPress={() => addSpending(group)}
+                  onPress={() => addSavingsToGroup(group)}
                   style={styles.inlineButton}
-                  text={t("Record expense from this group")}
+                  text={t("Add savings to this group")}
                   type="secondary"
                 />
                 {typeof group.id === "number" ? (
@@ -526,29 +697,6 @@ export default function SavingsMovementsScreen({ navigation }) {
                     )}
                     {!movement.isRecurringOccurrence ? (
                       <>
-                        <CustomText type="body4" text={t("Amount used from this account's savings")} />
-                        <CustomTextInput
-                          keyboardType="decimal-pad"
-                          placeholder="0"
-                          setValue={value =>
-                            setSavingsUsedDrafts(current => ({
-                              ...current,
-                              [movement.id]: value,
-                            }))
-                          }
-                          style={styles.inputSpacing}
-                          value={String(
-                            savingsUsedDrafts[movement.id] ??
-                              movement.savings_used ??
-                              0,
-                          )}
-                        />
-                        <CustomButton
-                          onPress={() => saveSavingsUsed(movement)}
-                          style={styles.inlineButton}
-                          text={t("Save amount used")}
-                          type="secondary"
-                        />
                         <CustomButton
                           onPress={() => confirmDeleteMovement(movement)}
                           style={styles.inlineButton}
@@ -605,17 +753,46 @@ export default function SavingsMovementsScreen({ navigation }) {
                 ))}
                 {group.spending.length ? (
                   <View style={styles.savingItem}>
-                    <CustomText type="body4" text={t("Recorded expenses")} />
+                    <CustomText
+                      type="body4"
+                      text={t("Money used from this group")}
+                    />
                     {group.spending.map(movement => (
-                      <View key={movement.id}>
-                        {dateOptions(
-                          `${formatDisplayDate(movement.date)} · ${movement.name} · -${money(
-                            movement.inflated_value ?? movement.value,
-                            currency,
-                          )}`,
-                        )}
+                      <View key={movement.id} style={localStyles.useRow}>
+                        <View style={localStyles.useText}>
+                          {dateOptions(
+                            `${formatDisplayDate(movement.date)} · ${movement.name} · -${money(
+                              movement.inflated_value ?? movement.value,
+                              currency,
+                            )}${
+                              movement.date.slice(0, 10) > today
+                                ? ` · ${t("scheduled")}`
+                                : ""
+                            }`,
+                          )}
+                        </View>
+                        <CustomButton
+                          accessibilityLabel={t("Delete {name}", { name: movement.name })}
+                          onPress={() => confirmDeleteUse(movement)}
+                          style={localStyles.deleteUseButton}
+                          text="✕"
+                          type="warning"
+                        />
                       </View>
                     ))}
+                    {dateOptions(
+                      t("Used so far: {amount}", {
+                        amount: money(
+                          group.spending
+                            .filter(movement => movement.date.slice(0, 10) <= today)
+                            .reduce(
+                              (total, movement) => total + Number(movement.value || 0),
+                              0,
+                            ),
+                          currency,
+                        ),
+                      }),
+                    )}
                   </View>
                 ) : null}
               </EntryCard>
@@ -643,5 +820,36 @@ const localStyles = StyleSheet.create({
   },
   createGroupForm: {
     marginTop: 12,
+  },
+  useForm: {
+    marginTop: 12,
+  },
+  actionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 10,
+  },
+  actionButton: {
+    flexShrink: 1,
+  },
+  helpButton: {
+    minWidth: 44,
+    minHeight: 40,
+    paddingVertical: 4,
+  },
+  useRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  useText: {
+    flex: 1,
+  },
+  deleteUseButton: {
+    minWidth: 40,
+    minHeight: 36,
+    paddingVertical: 2,
+    marginTop: 6,
   },
 });

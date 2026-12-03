@@ -115,6 +115,13 @@ requires confirmation and removes its schedule and calculated occurrences.
   occurrences through the stop date and cannot be undone; create a new transfer
   to resume. Deleting a transfer removes its record and all derived occurrences,
   including historical occurrences.
+- Credit card payments are transfers from a non-credit account to a credit
+  account. The add form (Home → Add and Money variations) offers **Pay credit**
+  when a credit account exists: it starts on the card's next payment date with
+  the amount still owed on the statement whose cut is on or before the payment
+  date (or everything owed on the card that day when that statement is paid),
+  and validates the paying account's projected balance. Money variations lists
+  credit card payments and lets the user delete them.
 - Deleting an account requires confirmation. Reassign its opening balance and
   linked transactions/scheduled charges to another account when one exists;
   do not silently discard money movements.
@@ -128,7 +135,9 @@ requires confirmation and removes its schedule and calculated occurrences.
 Users can create recurring deductions assigned to an account. Recurrence supports
 monthly, annual, and custom schedules, with a specified deduction day/date pattern.
 Scheduled deductions must participate in forward cash-flow projections from the
-configured start date. Users can pause/resume or delete a subscription; creating
+configured start date. Users can pause/resume or delete a subscription; pausing keeps the charges
+made up to the pause date, and resuming skips the charges that fell inside the
+pause; creating
 or resuming one must check its projected effect on the combined balance and
 assigned account over the next six months.
 
@@ -162,8 +171,12 @@ including their account and whether they are ongoing, ended, or stopped.
 Allow the user to create a savings group from this screen and assign an existing
 tag to a previously untagged savings movement. A group shows its available
 amount, additions, recurring occurrences, and expenses recorded against the
-group. Users can record how much of a savings contribution has been used; reject
-usage greater than savings available in that account. Recording an expense from
+group. Users record money used from a group as separate "savings used"
+transactions (amount, optional note, the account holding the savings, dated
+today), which add up and can be deleted individually; reject usage greater than
+the group's savings available in that account. A help button explains that
+using savings does not change account balances, while adding savings to a group
+does. Older single "amount used" values are migrated into one such transaction. Recording an expense from
 savings identifies where reserved savings were spent and must not deduct the
 same funds from the account a second time. Deleting a contribution or group
 requires confirmation. Deleting a group removes its tag from savings additions

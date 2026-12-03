@@ -1234,3 +1234,127 @@ describe("savings group planned totals", () => {
     expect(plan.total).toBe(10 * 27 + 100);
   });
 });
+
+describe("credit card payments", () => {
+  const {
+    getCreditPaymentSuggestion,
+    getNextCreditPaymentDate,
+  } = require("../src/utils/creditAccountSchedule");
+  // Cut on the 18th, pay on the 3rd: purchases on 16 Dec are due 3 Jan.
+  const card = {
+    id: 3,
+    name: "Card",
+    opening_balance: 0,
+    account_type: "credit",
+    credit_cut_day: 18,
+    credit_payment_day: 3,
+  };
+  const asOf = new Date(2026, 11, 2, 12);
+  const data = overrides =>
+    emptyData({
+      accounts: [
+        { id: 1, name: "Main account", opening_balance: 200000 },
+        card,
+      ],
+      expenses: [
+        { id: 1, date: "2026-12-16", name: "Debt", value: 89000, kind: "expense", account_id: 3 },
+        { id: 2, date: "2026-12-16", name: "Food", value: 8000, kind: "expense", account_id: 3 },
+      ],
+      ...overrides,
+    });
+
+  test("schedules the next payment for the statement that closes next", () => {
+    const projection = getCashflowProjection(data(), asOf, 120);
+    expect(getNextCreditPaymentDate(card, projection, asOf)).toBe("2027-01-03");
+    expect(
+      getCreditPaymentSuggestion(card, projection, "2027-01-02", asOf),
+    ).toMatchObject({
+      cutDate: "2026-12-18",
+      dueDate: "2027-01-03",
+      statementAmount: 97000,
+      suggestedAmount: 97000,
+    });
+  });
+
+  test("a payment clears the card's debt from its date without changing the total", () => {
+    const paid = data({
+      accountTransfers: [
+        { id: 1, date: "2027-01-02", from_account_id: 1, to_account_id: 3, amount: 97000 },
+      ],
+    });
+    const projection = getCashflowProjection(paid, asOf, 120);
+    const before = getAccountBalancesOnDate(projection, "2027-01-01", asOf);
+    const after = getAccountBalancesOnDate(projection, "2027-01-02", asOf);
+    expect(before.accounts.find(row => row.id === 3).balance).toBe(-97000);
+    expect(after.accounts.find(row => row.id === 3).balance).toBe(0);
+    expect(after.accounts.find(row => row.id === 1).balance).toBe(103000);
+    expect(after.total).toBe(before.total);
+    expect(
+      getCreditPaymentSuggestion(card, projection, "2027-01-02", asOf)
+        .statementAmount,
+    ).toBe(0);
+  });
+});
+
+describe("paused subscriptions", () => {
+  const subscription = overrides => ({
+    id: 1,
+    name: "Streaming",
+    amount: 10,
+    account_id: 1,
+    start_date: "2026-09-05",
+    frequency: "monthly",
+    active: 0,
+    ...overrides,
+  });
+  const balanceOn = (sub, date) =>
+    getCashflowProjection(
+      emptyData({ subscriptions: [sub] }),
+      new Date(2026, 11, 20, 12),
+      30,
+    ).balances.find(entry => entry.date === date)?.balance;
+
+  test("keeps the charges made before the pause", () => {
+    // Charged 5 Sep, 5 Oct and 5 Nov; paused on 10 Nov.
+    expect(balanceOn(subscription({ paused_date: "2026-11-10" }), "2026-12-20")).toBe(70);
+  });
+
+  test("paused without a recorded date charges nothing, as before", () => {
+    expect(balanceOn(subscription(), "2026-12-20")).toBe(100);
+  });
+
+  test("an active subscription keeps charging", () => {
+    expect(balanceOn(subscription({ active: 1 }), "2026-12-20")).toBe(60);
+  });
+});
+
+describe("savings used from a group", () => {
+  const {
+    getGroupSavingsAvailable,
+  } = require("../src/utils/savingsCalculations");
+  const expenses = [
+    { id: 1, date: "2026-10-31", name: "Bus", value: 14800, kind: "savings", is_savings: 1, account_id: 1, tag_ids: "1", recurrence_frequency: "monthly" },
+    { id: 2, date: "2026-11-05", name: "Ride", value: 500, kind: "savings_use", is_savings_withdrawal: 1, account_id: 1, tag_ids: "1" },
+    { id: 3, date: "2026-11-06", name: "Ride", value: 500, kind: "savings_use", is_savings_withdrawal: 1, account_id: 1, tag_ids: "1" },
+    { id: 4, date: "2026-11-06", name: "Other goal", value: 1000, kind: "savings", is_savings: 1, account_id: 1, tag_ids: "2" },
+    { id: 5, date: "2026-11-07", name: "Untagged", value: 300, kind: "savings", is_savings: 1, account_id: 2, tag_ids: "" },
+  ];
+
+  test("adds every use instead of replacing the last one", () => {
+    expect(
+      getGroupSavingsAvailable(expenses, { tagId: 1, accountId: 1, asOfDate: "2026-12-02" }),
+    ).toBe(14800 * 2 - 1000);
+  });
+
+  test("counts only uses made by the date", () => {
+    expect(
+      getGroupSavingsAvailable(expenses, { tagId: 1, accountId: 1, asOfDate: "2026-11-05" }),
+    ).toBe(14800 - 500);
+  });
+
+  test("keeps groups, accounts and untagged savings apart", () => {
+    expect(getGroupSavingsAvailable(expenses, { tagId: 2, accountId: 1, asOfDate: "2026-12-02" })).toBe(1000);
+    expect(getGroupSavingsAvailable(expenses, { tagId: 1, accountId: 2, asOfDate: "2026-12-02" })).toBe(0);
+    expect(getGroupSavingsAvailable(expenses, { tagId: null, accountId: 2, asOfDate: "2026-12-02" })).toBe(300);
+  });
+});
